@@ -5,12 +5,14 @@ token must be set on client.token (or sent as an Authorization header).
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 
 import httpx
 import pytest
 from authlib.integrations.httpx_client import AsyncOAuth2Client
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 
 import app as auth_app
@@ -137,3 +139,92 @@ def test_userinfo_closes_oidc_client(client, monkeypatch):
 
 def test_audiences_from_claims_reads_azp_and_aud_list():
     assert auth_app.audiences_from_claims({"azp": "a", "aud": ["b", "c"]}) == {"a", "b", "c"}
+
+
+def test_audiences_from_claims_reads_rfc7662_client_id():
+    """Introspection responses identify the client via client_id, not aud/azp."""
+    assert auth_app.audiences_from_claims(
+        {
+            "active": True,
+            "client_id": "chinta-web",
+            "sub": "user-1",
+            "scope": "openid profile email",
+        }
+    ) == {"chinta-web"}
+
+
+def test_assert_audience_accepts_introspection_client_id(monkeypatch):
+    """IdPs with introspection_endpoint must accept RFC 7662 client_id matches."""
+    monkeypatch.setenv("OIDC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example")
+    auth_app._oidc_metadata = {
+        "authorization_endpoint": "https://idp.example/authorize",
+        "token_endpoint": "https://idp.example/token",
+        "userinfo_endpoint": "https://idp.example/userinfo",
+        "introspection_endpoint": "https://idp.example/introspect",
+    }
+
+    opaque_token = "opaque-access-token"
+    seen: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        assert str(request.url) == "https://idp.example/introspect"
+        return httpx.Response(
+            200,
+            json={
+                "active": True,
+                "client_id": "test-client",
+                "sub": "user-1",
+                "scope": "openid profile email",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def async_client_with_transport(*args, **kwargs):
+        kwargs.setdefault("transport", transport)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auth_app.httpx, "AsyncClient", async_client_with_transport)
+
+    asyncio.run(auth_app.assert_access_token_audience(opaque_token))
+    assert seen["url"] == "https://idp.example/introspect"
+
+
+def test_assert_audience_rejects_introspection_foreign_client_id(monkeypatch):
+    monkeypatch.setenv("OIDC_CLIENT_ID", "test-client")
+    monkeypatch.setenv("OIDC_CLIENT_SECRET", "test-secret")
+    monkeypatch.setenv("OIDC_ISSUER", "https://idp.example")
+    auth_app._oidc_metadata = {
+        "authorization_endpoint": "https://idp.example/authorize",
+        "token_endpoint": "https://idp.example/token",
+        "userinfo_endpoint": "https://idp.example/userinfo",
+        "introspection_endpoint": "https://idp.example/introspect",
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "active": True,
+                "client_id": "other-app-client",
+                "sub": "user-1",
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_async_client = httpx.AsyncClient
+
+    def async_client_with_transport(*args, **kwargs):
+        kwargs.setdefault("transport", transport)
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr(auth_app.httpx, "AsyncClient", async_client_with_transport)
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(auth_app.assert_access_token_audience("opaque-other-app-token"))
+    assert exc_info.value.status_code == 401
+    assert exc_info.value.detail["error"] == "invalid_token_audience"
