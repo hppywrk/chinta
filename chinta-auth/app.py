@@ -128,6 +128,14 @@ def get_token_from_header(credentials: HTTPAuthorizationCredentials | None = Sec
 
 
 def audiences_from_claims(claims: dict) -> set[str]:
+    """Collect client identifiers from OIDC/OAuth audience-related claims.
+
+    JWT access tokens commonly carry ``aud`` / ``azp``. RFC 7662 token
+    introspection uses ``client_id`` for the OAuth client the token was issued
+    to (``aud`` is optional and often absent). Ignoring ``client_id`` rejects
+    every valid introspected access token after login for Keycloak/Auth0/Okta
+    and similar IdPs that advertise ``introspection_endpoint``.
+    """
     out: set[str] = set()
     aud = claims.get("aud")
     if isinstance(aud, str) and aud:
@@ -137,6 +145,10 @@ def audiences_from_claims(claims: dict) -> set[str]:
     azp = claims.get("azp")
     if isinstance(azp, str) and azp:
         out.add(azp)
+    # RFC 7662 introspection (and some opaque-token responses).
+    client_id = claims.get("client_id")
+    if isinstance(client_id, str) and client_id:
+        out.add(client_id)
     return out
 
 
@@ -160,8 +172,8 @@ async def assert_access_token_audience(access_token: str) -> None:
 
     IdP ``/userinfo`` alone accepts any valid access token for that user, so a
     token minted for another OAuth app (same Google account) would authenticate
-    to Chinta. Require azp/aud (introspection, JWT claims, or Google tokeninfo)
-    to include ``OIDC_CLIENT_ID``.
+    to Chinta. Require azp/aud/client_id (introspection or JWT claims, or
+    Google tokeninfo) to include ``OIDC_CLIENT_ID``.
     """
     cfg = get_config()
     client_id = (cfg["client_id"] or "").strip()
